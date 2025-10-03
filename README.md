@@ -2,16 +2,6 @@
 
 A real-time 3D reconstruction system for the Stretch3 robot using MASt3R-SLAM with ROS2 integration and Unity visualization.
 
-## 📋 Table of Contents
-- [Codebase Overview](#codebase-overview)
-- [System Architecture](#system-architecture)
-- [System Workflow](#system-workflow)
-- [Multi-Process Architecture](#multi-process-architecture)
-- [Data Flow](#data-flow)
-- [System Startup Guide](#system-startup-guide)
-- [Dependencies](#dependencies)
-- [Troubleshooting](#troubleshooting)
-
 ## 🔍 Codebase Overview
 
 This project integrates **MASt3R-SLAM** (Real-Time Dense SLAM with 3D Reconstruction Priors) with **ROS2** for real-time operation on the Stretch3 robot platform. The system captures RGB-D data from the robot's RealSense camera, performs dense 3D reconstruction, and publishes the results for visualization in Unity.
@@ -63,15 +53,6 @@ Containerized development and deployment environment:
 
 #### 4. **Utilities**
 - **`start_rosbridge.sh`** - ROS2 bridge server for WebSocket communication
-
-### Technology Stack
-
-- **Deep Learning**: MASt3R (ViT-Large) for dense correspondence
-- **SLAM Backend**: LieTorch for Lie group optimization (Sim3)
-- **Visualization**: OpenGL, GLFW, ImGui
-- **ROS2**: Humble distribution
-- **Hardware**: Intel RealSense D435i camera
-- **Container**: Docker with NVIDIA GPU support
 
 ## 🏗️ System Architecture
 
@@ -326,59 +307,6 @@ The system uses Python multiprocessing for parallel execution:
                     └────────────────┘
 ```
 
-### Process Communication
-
-```python
-# Inter-process Communication Mechanisms
-
-1. Shared Memory
-   ├─ SharedKeyframes
-   │   ├─ T_WC (Camera poses)
-   │   ├─ X_canon (3D points)
-   │   ├─ C (Confidence maps)
-   │   └─ feat, pos (Features)
-   │
-   └─ SharedStates
-       ├─ Current frame data
-       ├─ Mode (INIT/TRACKING/RELOC)
-       ├─ Optimization task queue
-       └─ Relocation semaphore
-
-2. Queues (Manager.Queue)
-   ├─ main2viz: Main → Visualization
-   │   └─ Window messages
-   │
-   └─ viz2main: Visualization → Main
-       └─ User control (pause/terminate)
-
-3. Locks (Manager.RLock)
-   ├─ keyframes.lock: Protect keyframe access
-   ├─ states.lock: Protect state updates
-   └─ save_lock: Prevent save reentrancy
-
-4. Synchronization
-   ├─ Mode flags: Control state machine
-   ├─ Task lists: Queue optimization jobs
-   └─ Semaphores: Count pending operations
-```
-
-### CPU-Only Visualization
-
-To avoid CUDA memory conflicts between processes:
-
-```python
-def _run_visualization_cpu(cfg, states, keyframes, main2viz, viz2main):
-    """
-    Visualization runs in CPU-only mode to prevent cross-process 
-    CUDA memory issues.
-    """
-    import os
-    os.environ["CUDA_VISIBLE_DEVICES"] = ""  # Hide GPU from subprocess
-    
-    from mast3r_slam.visualization import run_visualization
-    run_visualization(cfg, states, keyframes, main2viz, viz2main)
-```
-
 ## 📊 Data Flow
 
 ### 1. Image Data Flow
@@ -515,17 +443,6 @@ Final Save (On shutdown):
 
 Follow these steps to launch the complete Stretch3 Dynamic Reconstruction system:
 
-### Prerequisites
-
-- **Hardware**: Stretch3 robot with RealSense D435i camera
-- **Software**: 
-  - Docker with NVIDIA GPU support
-  - ROS2 Humble
-  - X11 forwarding configured
-- **Network**: Both computers (processing and Stretch3) on same network
-
-### Step-by-Step Startup
-
 #### **Step 1: Start Docker Container**
 
 On the processing computer (with GPU):
@@ -533,22 +450,6 @@ On the processing computer (with GPU):
 ```bash
 cd /path/to/Strethc3_Dynamic_Reconstruction/docker
 ./run_mast3r.sh
-```
-
-**What this does:**
-- Builds/starts the Docker container with GPU support
-- Installs all dependencies (MASt3R, ROS2, etc.)
-- Mounts necessary volumes (logs, datasets, code)
-- Sets up X11 forwarding for GUI
-- Container stays running in background
-
-**Expected output:**
-```
->>> Fixing GUI Resources for MASt3R-SLAM
-✓ in3d resources copied
-✓ MASt3R-SLAM resources copied
->>> Installing dependencies...
-✓ Installation complete
 ```
 
 #### **Step 2: Launch MASt3R-SLAM with Visualization**
@@ -613,33 +514,4 @@ python3 auto_anchor_from_pointcloud.py --ros-args \
   -p camera_frame:=camera_color_optical_frame \
   -p mast3r_frame:=mast3r_map \
   -p fallback_to_latest:=true
-```
-
-### Verification
-
-After all steps, verify the system is working:
-
-```bash
-# Check all topics are publishing
-ros2 topic list
-
-# Expected topics:
-# /camera/camera/color/image_raw
-# /camera/camera/color/camera_info
-# /mast3r/pointcloud
-# /mast3r/pointcloud_in_map
-
-# Check point cloud rate
-ros2 topic hz /mast3r/pointcloud_in_map
-
-# Check transform tree
-ros2 run tf2_tools view_frames
-# Should show: map → mast3r_map → camera frames
-
-# Monitor SLAM status (in Docker container)
-# Watch the visualization window and terminal output
-# Should see:
-# - New keyframes being added
-# - FPS statistics
-# - Periodic saves to logs/
 ```
