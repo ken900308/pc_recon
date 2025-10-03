@@ -551,106 +551,45 @@ cd /path/to/Strethc3_Dynamic_Reconstruction/docker
 ✓ Installation complete
 ```
 
-#### **Step 2: Enter Container and Open Two Terminals**
+#### **Step 2: Launch MASt3R-SLAM with Visualization**
 
-Open two terminal windows and enter the container:
+Enter the container and start SLAM:
 
-**Terminal 1 (SLAM):**
 ```bash
 docker exec -it mast3r_git bash
-```
-
-**Terminal 2 (Unity Publisher):**
-```bash
-docker exec -it mast3r_git bash
-```
-
-#### **Step 3: Launch MASt3R-SLAM with Visualization**
-
-In **Terminal 1**:
-
-```bash
 cd /workspace/MASt3R-SLAM
 ./launch_mast3r_visual_ros2_v1.sh --viz
 ```
 
-**Parameters:**
+**Available parameters:**
 - `--viz`: Enable OpenGL visualization window
 - `--no-viz`: Disable visualization (headless mode)
 - `--fps <N>`: Set maximum processing FPS (default: 15)
 - `--save-as <name>`: Set output filename prefix
 
-**Expected output:**
-```
-🚀 Starting MASt3R-SLAM with Visualization for Stretch3 Robot
-====================================================
-📋 Configuration:
-  • Visualization: ENABLED (CPU-only)
-  • Max FPS: 15.0
-  • Save prefix: stretch3_slam
-  • Device: cuda:0
-  • Image topic: /camera/camera/color/image_raw
-  • Camera info: /camera/camera/color/camera_info
+#### **Step 3: Launch Unity Point Cloud Publisher**
 
-✅ MASt3R model loaded
-⏳ Waiting for camera intrinsics...
-📐 Camera intrinsics received!
-🚀 SLAM fully initialized!
-```
-
-**The visualization window should appear showing:**
-- 3D point cloud reconstruction
-- Camera frustums (green = current, red = keyframes)
-- Keyframe connections
-- Current/keyframe images in GUI panel
-
-#### **Step 4: Launch Unity Point Cloud Publisher**
-
-In **Terminal 2**:
+In a new terminal, enter the container and start the publisher:
 
 ```bash
+docker exec -it mast3r_git bash
 cd /workspace/MASt3R-SLAM
 source launch_unity_publisher.sh
 ```
 
-**What this does:**
-- Starts ROS2 bridge server (WebSocket)
-- Publishes point clouds for Unity visualization
-- Enables remote visualization
+#### **Step 4: Start Stretch3 Robot System**
 
-**Expected output:**
-```
-Starting Unity point cloud publisher...
-[INFO] [rosbridge_server]: Rosbridge WebSocket server started on port 9090
-```
+On the **Stretch3 robot computer**, follow the startup procedure from: https://github.com/hrc-pme/stretch3
 
-#### **Step 5: Start Stretch3 Robot System**
-
-On the **Stretch3 robot computer**:
-
-```bash
-# Follow the startup procedure from:
-# https://github.com/hrc-pme/stretch3
-
-# This typically includes:
-# 1. Robot hardware initialization
-# 2. Camera drivers (RealSense)
-# 3. Base ROS2 nodes
-```
-
-**Verify camera is publishing:**
+Verify camera is publishing:
 ```bash
 ros2 topic list | grep camera
 ros2 topic hz /camera/camera/color/image_raw
 ```
 
-Expected: ~30 Hz image stream
+#### **Step 5: Launch Point Cloud Transform Node**
 
-#### **Step 6: Launch Transform Nodes**
-
-Still on the **Stretch3 robot computer**, open two more terminals.
-
-**Terminal A - Point Cloud Transform:**
+On the **Stretch3 robot computer**:
 
 ```bash
 cd /path/to/Strethc3_Dynamic_Reconstruction/ros\ node\ for\ stretch3/
@@ -662,19 +601,9 @@ python3 pc2_to_map.py --ros-args \
   -p world_frame:=map
 ```
 
-**What this does:**
-- Subscribes to MASt3R point cloud output
-- Transforms from `mast3r_map` frame to robot `map` frame
-- Publishes transformed point cloud
+#### **Step 6: Launch Automatic Anchor Node**
 
-**Expected output:**
-```
-[INFO] Point cloud transformer initialized
-[INFO] Waiting for transform: mast3r_map → map
-[INFO] Transform acquired, processing point clouds...
-```
-
-**Terminal B - Automatic Anchor:**
+In a new terminal on the **Stretch3 robot computer**:
 
 ```bash
 cd /path/to/Strethc3_Dynamic_Reconstruction/ros\ node\ for\ stretch3/
@@ -684,20 +613,6 @@ python3 auto_anchor_from_pointcloud.py --ros-args \
   -p camera_frame:=camera_color_optical_frame \
   -p mast3r_frame:=mast3r_map \
   -p fallback_to_latest:=true
-```
-
-**What this does:**
-- Automatically computes and maintains transform between `map` and `mast3r_map`
-- Uses camera pose and point cloud data for alignment
-- Fallback to last known transform if tracking is lost
-- Publishes static transform for coordinate alignment
-
-**Expected output:**
-```
-[INFO] Auto anchor node initialized
-[INFO] Monitoring frames: map, camera_color_optical_frame, mast3r_map
-[INFO] Anchor computed and published
-[INFO] Fallback mode: enabled
 ```
 
 ### Verification
@@ -728,257 +643,3 @@ ros2 run tf2_tools view_frames
 # - FPS statistics
 # - Periodic saves to logs/
 ```
-
-### System Status Indicators
-
-**Healthy Operation:**
-```
-Terminal 1 (SLAM):
-📊 Stats: 450 images received, 442 processed (98.2%), 8 dropped (1.8%), 
-         23 keyframes, Effective FPS: 14.8, Last save: 3.2s ago
-
-Terminal 2 (Unity):
-[INFO] [rosbridge_server]: Client connected
-
-Terminal A (Transform):
-[INFO] Transformed point cloud: 245678 points
-
-Terminal B (Anchor):
-[INFO] Anchor stable, transform published
-```
-
-**Troubleshooting:**
-- No visualization window: Check X11 forwarding (`echo $DISPLAY`, `xhost +local:docker`)
-- No images received: Verify camera topics on Stretch3
-- Transform errors: Check TF tree, restart auto_anchor node
-- Low FPS: Reduce `--fps` parameter or disable visualization
-
-### Shutdown Procedure
-
-**Graceful shutdown:**
-
-1. Press `Ctrl+C` in SLAM terminal (Terminal 1)
-   - Wait for final save: `stretch3_slam_final.ply`
-
-2. Press `Ctrl+C` in Unity publisher (Terminal 2)
-
-3. Stop transform nodes (Terminals A & B)
-
-4. Stop Stretch3 robot system
-
-5. Exit Docker container:
-   ```bash
-   exit  # In both terminal windows
-   ```
-
-6. Stop container (optional):
-   ```bash
-   docker stop mast3r_git
-   ```
-
-**Output files location:**
-```
-MASt3R-SLAM/logs/
-├── stretch3_slam_partial_1234567890.123.ply
-├── stretch3_slam_partial_1234567895.456.ply
-├── ...
-└── stretch3_slam_final.ply
-```
-
-## 📦 Dependencies
-
-### Core Dependencies
-
-```yaml
-Python: 3.10+
-PyTorch: 2.5.1 with CUDA 11.8/12.1/12.4
-ROS2: Humble
-
-Key Libraries:
-  - lietorch: Lie group optimization
-  - mast3r: Dense correspondence model
-  - dust3r: Geometric utilities
-  - in3d: 3D visualization framework
-  - moderngl: OpenGL bindings
-  - imgui: GUI interface
-  - opencv-python: Image processing
-  - pyrealsense2: RealSense camera driver
-  - cv_bridge: ROS2-OpenCV bridge
-```
-
-### Installation
-
-All dependencies are automatically installed when running `./run_mast3r.sh`. For manual installation, see `MASt3R-SLAM/README.md`.
-
-## 🔧 Troubleshooting
-
-### Common Issues
-
-#### 1. **Visualization Window Not Appearing**
-
-**Symptoms:** SLAM runs but no OpenGL window appears
-
-**Solutions:**
-```bash
-# Check DISPLAY variable
-echo $DISPLAY  # Should output :0 or :1
-
-# Enable X11 forwarding
-xhost +local:docker
-
-# Verify OpenGL support in container
-docker exec -it mast3r_git glxinfo | grep "OpenGL version"
-
-# Check container DISPLAY variable
-docker exec -it mast3r_git bash -c "echo \$DISPLAY"
-```
-
-If still not working, run in headless mode:
-```bash
-./launch_mast3r_visual_ros2_v1.sh --no-viz
-```
-
-#### 2. **No Images Received**
-
-**Symptoms:** "⏳ Waiting for images..." message persists
-
-**Solutions:**
-```bash
-# On Stretch3 robot, verify camera is publishing
-ros2 topic list | grep camera
-ros2 topic echo /camera/camera/color/image_raw --once
-
-# Check ROS_DOMAIN_ID matches
-echo $ROS_DOMAIN_ID  # Should be same on both computers (default: 0)
-
-# Verify network connectivity
-ros2 node list  # Should see nodes from both computers
-```
-
-#### 3. **Transform Errors**
-
-**Symptoms:** "Transform not found: mast3r_map → map"
-
-**Solutions:**
-```bash
-# Check if auto_anchor is running
-ros2 node list | grep auto_anchor
-
-# Verify TF tree
-ros2 run tf2_tools view_frames
-evince frames.pdf
-
-# Restart auto_anchor with verbose logging
-python3 auto_anchor_from_pointcloud.py --ros-args \
-  -p world_frame:=map \
-  -p camera_frame:=camera_color_optical_frame \
-  -p mast3r_frame:=mast3r_map \
-  -p fallback_to_latest:=true \
-  --log-level debug
-```
-
-#### 4. **Low FPS / Processing Lag**
-
-**Symptoms:** FPS < 10, high dropped frame count
-
-**Solutions:**
-```bash
-# Reduce max FPS
-./launch_mast3r_visual_ros2_v1.sh --viz --fps 10
-
-# Disable visualization for better performance
-./launch_mast3r_visual_ros2_v1.sh --no-viz
-
-# Check GPU utilization
-nvidia-smi
-
-# Reduce image resolution (in code, modify img_size parameter)
-```
-
-#### 5. **CUDA Out of Memory**
-
-**Symptoms:** "CUDA out of memory" errors
-
-**Solutions:**
-```bash
-# Clear CUDA cache
-python3 -c "import torch; torch.cuda.empty_cache()"
-
-# Restart container to reset GPU memory
-docker restart mast3r_git
-
-# Reduce buffer size (edit mast3r_slam_visual_ros2_improved.py)
-# Change: self.image_buffer = deque(maxlen=3)
-# To:     self.image_buffer = deque(maxlen=1)
-```
-
-#### 6. **Container Won't Start**
-
-**Symptoms:** Docker errors during startup
-
-**Solutions:**
-```bash
-# Check NVIDIA Docker runtime
-docker run --rm --gpus all nvidia/cuda:11.8.0-base-ubuntu22.04 nvidia-smi
-
-# Rebuild container
-cd docker/
-docker-compose down
-docker-compose build --no-cache
-docker-compose up -d
-
-# Check logs
-docker logs mast3r_git
-```
-
-### Logs and Debugging
-
-```bash
-# SLAM logs
-docker exec -it mast3r_git bash
-cd /workspace/MASt3R-SLAM/logs
-ls -lh *.ply  # Check saved reconstructions
-
-# ROS2 logs
-ros2 topic list -v  # Verbose topic info
-ros2 node info /mast3r_slam_node  # Node details
-ros2 doctor  # System health check
-
-# Container logs
-docker logs mast3r_git
-docker exec -it mast3r_git bash
-# Inside container:
-nvidia-smi
-python3 --version
-ros2 --version
-```
-
-## 📚 References
-
-- **MASt3R-SLAM**: [Paper](https://arxiv.org/abs/2412.12392) | [Project Page](https://edexheim.github.io/mast3r-slam/)
-- **Stretch3 Robot**: [GitHub](https://github.com/hrc-pme/stretch3)
-- **ROS2 Humble**: [Documentation](https://docs.ros.org/en/humble/)
-
-## 📄 License
-
-This project integrates multiple open-source components. Please refer to individual component licenses:
-- MASt3R-SLAM: See `MASt3R-SLAM/LICENSE.md`
-- Stretch3: See Stretch3 repository
-
-## 🤝 Contributing
-
-For issues and contributions related to:
-- MASt3R-SLAM core: See [MASt3R-SLAM repository](https://github.com/rmurai0610/MASt3R-SLAM)
-- Stretch3 integration: Open issues in this repository
-- Robot system: See [Stretch3 repository](https://github.com/hrc-pme/stretch3)
-
-## 📧 Contact
-
-For questions or support, please open an issue in the respective repository.
-
----
-
-**Last Updated:** 2025-10-03  
-**System Version:** v1.0  
-**ROS2 Distribution:** Humble  
-**Docker Base:** Ubuntu 22.04 + CUDA 11.8
