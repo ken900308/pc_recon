@@ -2,6 +2,83 @@
 
 A real-time 3D reconstruction system for the Stretch3 robot using MASt3R-SLAM with ROS2 integration and Unity visualization.
 
+## 🚀 System Startup Guide
+
+Follow these steps to launch the complete Stretch3 Dynamic Reconstruction system:
+
+#### **Step 1: Start Docker Container**
+
+On the processing computer (with GPU):
+
+```bash
+cd /path/to/Strethc3_Dynamic_Reconstruction/docker
+./run_mast3r.sh
+```
+
+#### **Step 2: Launch MASt3R-SLAM with Visualization**
+
+Enter the container and start SLAM:
+
+```bash
+docker exec -it mast3r_git bash
+cd /workspace/MASt3R-SLAM
+./launch_mast3r_visual_ros2_v1.sh --viz
+```
+
+**Available parameters:**
+- `--viz`: Enable OpenGL visualization window
+- `--no-viz`: Disable visualization (headless mode)
+- `--fps <N>`: Set maximum processing FPS (default: 15)
+- `--save-as <name>`: Set output filename prefix
+
+#### **Step 3: Launch Unity Point Cloud Publisher**
+
+In a new terminal, enter the container and start the publisher:
+
+```bash
+docker exec -it mast3r_git bash
+cd /workspace/MASt3R-SLAM
+source launch_unity_publisher.sh
+```
+
+#### **Step 4: Start Stretch3 Robot System**
+
+On the **Stretch3 robot computer**, follow the startup procedure from: https://github.com/hrc-pme/stretch3
+
+Verify camera is publishing:
+```bash
+ros2 topic list | grep camera
+ros2 topic hz /camera/camera/color/image_raw
+```
+
+#### **Step 5: Launch Point Cloud Transform Node**
+
+On the **Stretch3 robot computer**:
+
+```bash
+cd /path/to/Strethc3_Dynamic_Reconstruction/ros\ node\ for\ stretch3/
+
+python3 pc2_to_map.py --ros-args \
+  -p input_topic:=/mast3r/pointcloud \
+  -p output_topic:=/mast3r/pointcloud_in_map \
+  -p cloud_frame:=mast3r_map \
+  -p world_frame:=map
+```
+
+#### **Step 6: Launch Automatic Anchor Node**
+
+In a new terminal on the **Stretch3 robot computer**:
+
+```bash
+cd /path/to/Strethc3_Dynamic_Reconstruction/ros\ node\ for\ stretch3/
+
+python3 auto_anchor_from_pointcloud.py --ros-args \
+  -p world_frame:=map \
+  -p camera_frame:=camera_color_optical_frame \
+  -p mast3r_frame:=mast3r_map \
+  -p fallback_to_latest:=true
+```
+
 ## 🔍 Codebase Overview
 
 This project integrates **MASt3R-SLAM** (Real-Time Dense SLAM with 3D Reconstruction Priors) with **ROS2** for real-time operation on the Stretch3 robot platform. The system captures RGB-D data from the robot's RealSense camera, performs dense 3D reconstruction, and publishes the results for visualization in Unity.
@@ -437,81 +514,4 @@ Processing Thread
 
 Final Save (On shutdown):
         └─ stretch3_slam_final.ply
-```
-
-## 🚀 System Startup Guide
-
-Follow these steps to launch the complete Stretch3 Dynamic Reconstruction system:
-
-#### **Step 1: Start Docker Container**
-
-On the processing computer (with GPU):
-
-```bash
-cd /path/to/Strethc3_Dynamic_Reconstruction/docker
-./run_mast3r.sh
-```
-
-#### **Step 2: Launch MASt3R-SLAM with Visualization**
-
-Enter the container and start SLAM:
-
-```bash
-docker exec -it mast3r_git bash
-cd /workspace/MASt3R-SLAM
-./launch_mast3r_visual_ros2_v1.sh --viz
-```
-
-**Available parameters:**
-- `--viz`: Enable OpenGL visualization window
-- `--no-viz`: Disable visualization (headless mode)
-- `--fps <N>`: Set maximum processing FPS (default: 15)
-- `--save-as <name>`: Set output filename prefix
-
-#### **Step 3: Launch Unity Point Cloud Publisher**
-
-In a new terminal, enter the container and start the publisher:
-
-```bash
-docker exec -it mast3r_git bash
-cd /workspace/MASt3R-SLAM
-source launch_unity_publisher.sh
-```
-
-#### **Step 4: Start Stretch3 Robot System**
-
-On the **Stretch3 robot computer**, follow the startup procedure from: https://github.com/hrc-pme/stretch3
-
-Verify camera is publishing:
-```bash
-ros2 topic list | grep camera
-ros2 topic hz /camera/camera/color/image_raw
-```
-
-#### **Step 5: Launch Point Cloud Transform Node**
-
-On the **Stretch3 robot computer**:
-
-```bash
-cd /path/to/Strethc3_Dynamic_Reconstruction/ros\ node\ for\ stretch3/
-
-python3 pc2_to_map.py --ros-args \
-  -p input_topic:=/mast3r/pointcloud \
-  -p output_topic:=/mast3r/pointcloud_in_map \
-  -p cloud_frame:=mast3r_map \
-  -p world_frame:=map
-```
-
-#### **Step 6: Launch Automatic Anchor Node**
-
-In a new terminal on the **Stretch3 robot computer**:
-
-```bash
-cd /path/to/Strethc3_Dynamic_Reconstruction/ros\ node\ for\ stretch3/
-
-python3 auto_anchor_from_pointcloud.py --ros-args \
-  -p world_frame:=map \
-  -p camera_frame:=camera_color_optical_frame \
-  -p mast3r_frame:=mast3r_map \
-  -p fallback_to_latest:=true
 ```
