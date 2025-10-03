@@ -15,8 +15,8 @@ if command -v xhost >/dev/null 2>&1; then
 fi
 
 # 用 docker compose 啟動工作容器，在容器內做安裝＋執行（不自動刪除）
-docker compose up -d mast3r
-docker exec -it mast3r-slam bash -lc "
+docker compose up -d mast3r_git
+docker exec -it mast3r_git bash -lc "
   set -euo pipefail
 
   echo '>>> Fixing GUI Resources for MASt3R-SLAM'

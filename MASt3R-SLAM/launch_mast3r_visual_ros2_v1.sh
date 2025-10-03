@@ -170,7 +170,7 @@ cleanup() {
     echo "✅ Cleanup completed"
     echo ""
     echo "📁 Check logs/ directory for saved reconstructions:"
-    ls -la logs/*.ply 2>/dev/null || echo "   (No PLY files found yet)"
+    # ls -la logs/*.ply 2>/dev/null || echo "   (No PLY files found yet)"
 }
 
 # Set up trap for cleanup

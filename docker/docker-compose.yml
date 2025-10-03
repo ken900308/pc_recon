@@ -1,11 +1,11 @@
 
 services:
-  mast3r:
+  mast3r_git:
     build:
       context: ..
       dockerfile: docker/dockerfile   # 你的 dockerfile 路徑
     image: mast3r-slam:latest
-    container_name: mast3r-slam
+    container_name: mast3r_git
 
     # GPU
     gpus: all
