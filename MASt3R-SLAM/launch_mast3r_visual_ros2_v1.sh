@@ -10,8 +10,8 @@ echo "===================================================="
 ENABLE_VIZ=${ENABLE_VIZ:-false}  # Default: disable visualization for stability
 MAX_FPS=${MAX_FPS:-15.0}         # Default: 15 FPS max processing rate
 SAVE_AS=${SAVE_AS:-stretch3_slam}
-IMAGE_TOPIC=${IMAGE_TOPIC:-/camera/camera/color/image_raw}
-CAMERA_INFO_TOPIC=${CAMERA_INFO_TOPIC:-/camera/camera/color/camera_info}
+IMAGE_TOPIC=${IMAGE_TOPIC:-/stretch3/camera/camera/color/image_raw/compressed/fusion}
+CAMERA_INFO_TOPIC=${CAMERA_INFO_TOPIC:-/camera_mid/camera_mid/color/camera_info}
 DEVICE=${DEVICE:-cuda:0}
 
 # Help function
@@ -100,6 +100,7 @@ cd /workspace/MASt3R-SLAM
 # Setup ROS2 environment  
 echo "🔧 Setting up ROS2 environment..."
 source /opt/ros/humble/setup.bash
+export ROS_DOMAIN_ID=150
 
 # # Clean up any remaining processes and CUDA memory
 # echo "🧹 Cleaning up previous processes..."
@@ -111,9 +112,6 @@ source /opt/ros/humble/setup.bash
 # Clear CUDA cache if available
 echo "🔧 Clearing CUDA cache..."
 python3 -c "import torch; torch.cuda.empty_cache(); print('CUDA cache cleared')" 2>/dev/null || echo "CUDA cache clear skipped"
-
-# Set ROS domain ID
-export ROS_DOMAIN_ID=0
 
 # Setup Python paths for MASt3R
 export PYTHONPATH="/workspace/MASt3R-SLAM/thirdparty/mast3r:/workspace/MASt3R-SLAM:${PYTHONPATH:-}"

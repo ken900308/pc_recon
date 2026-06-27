@@ -1,9 +1,8 @@
-
 services:
   mast3r_git:
     build:
       context: ..
-      dockerfile: docker/dockerfile   # 你的 dockerfile 路徑
+      dockerfile: docker/dockerfile # 你的 dockerfile 路徑
     image: mast3r-slam:latest
     container_name: mast3r_git
 
@@ -30,6 +29,7 @@ services:
       - ../MASt3R-SLAM/resources/programs/lines.glsl:/workspace/MASt3R-SLAM/resources/programs/lines.glsl:ro
 
       - ../MASt3R-SLAM:/workspace/MASt3R-SLAM:rw
+      - ../environment.sh:/workspace/environment.sh:rw
 
       # Runtime scripts for enhanced functionality
       - ./run_python_enhanced.sh:/workspace/run_python_enhanced.sh:ro
@@ -54,4 +54,4 @@ services:
     stdin_open: true
 
     # 預設進 bash，之後要跑程式再自己覆蓋
-    command: ["/bin/bash"]
+    command: [ "/bin/bash" ]

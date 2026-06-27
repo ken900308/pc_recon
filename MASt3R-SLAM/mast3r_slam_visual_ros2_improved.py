@@ -27,8 +27,12 @@ import datetime
 import rclpy
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy, DurabilityPolicy
-from sensor_msgs.msg import Image, CameraInfo
+from sensor_msgs.msg import Image, CompressedImage, CameraInfo, PointCloud2, PointField
+from geometry_msgs.msg import PoseArray, Pose, TransformStamped
+from tf2_msgs.msg import TFMessage
+from std_msgs.msg import Header
 from cv_bridge import CvBridge
+import tf2_ros
 
 # Add MASt3R paths
 sys.path.insert(0, '/workspace/MASt3R-SLAM/thirdparty/mast3r')
@@ -107,11 +111,17 @@ class MASt3RSLAMVisualizationNode(Node):
         # Initialize parameters
         self.declare_parameter('config_file', 'config/base.yaml')
         self.declare_parameter('save_as', 'stretch3_slam')
-        self.declare_parameter('image_topic', '/camera/camera/color/image_raw')
-        self.declare_parameter('camera_info_topic', '/camera/camera/color/camera_info')
+        self.declare_parameter('image_topic', '/camera_mid/camera_mid/color/image_raw/compressed')
+        self.declare_parameter('camera_info_topic', '/camera_mid/camera_mid/color/camera_info')
         self.declare_parameter('device', 'cuda:0')
         self.declare_parameter('enable_visualization', False)  # 預設關閉視覺化
         self.declare_parameter('max_fps', 15.0)  # 新增：最大處理 FPS
+        
+        # 新增：Rosbridge 參數（用於不穩定 WiFi 環境）
+        self.declare_parameter('use_rosbridge', False)
+        self.declare_parameter('rosbridge_host', '192.168.0.212')
+        self.declare_parameter('rosbridge_port', 9090)
+        self.declare_parameter('rosbridge_use_compressed', True)  # 新增：使用壓縮圖像
         
         # Get parameters
         self.config_file = self.get_parameter('config_file').get_parameter_value().string_value
@@ -121,6 +131,12 @@ class MASt3RSLAMVisualizationNode(Node):
         self.device = self.get_parameter('device').get_parameter_value().string_value
         self.enable_visualization = self.get_parameter('enable_visualization').get_parameter_value().bool_value
         self.max_fps = self.get_parameter('max_fps').get_parameter_value().double_value
+        
+        # 取得 rosbridge 參數
+        self.use_rosbridge = self.get_parameter('use_rosbridge').get_parameter_value().bool_value
+        self.rosbridge_host = self.get_parameter('rosbridge_host').get_parameter_value().string_value
+        self.rosbridge_port = self.get_parameter('rosbridge_port').get_parameter_value().integer_value
+        self.rosbridge_use_compressed = self.get_parameter('rosbridge_use_compressed').get_parameter_value().bool_value
         
         # Initialize CV bridge
         self.bridge = CvBridge()
@@ -164,13 +180,26 @@ class MASt3RSLAMVisualizationNode(Node):
             durability=DurabilityPolicy.VOLATILE
         )
         
-        # Create subscribers
-        self.image_sub = self.create_subscription(
-            Image,
-            self.image_topic,
-            self.image_callback,
-            image_qos
-        )
+        # Create subscribers - 根據配置選擇 ROS2 原生或 rosbridge
+        if self.use_rosbridge:
+            # 使用 rosbridge (TCP WebSocket) 訂閱
+            self.get_logger().info(f"🌐 Using rosbridge: {self.rosbridge_host}:{self.rosbridge_port}")
+            self.image_sub = None  # 不使用 ROS2 原生訂閱
+            self.ros_client = None
+            self.rosbridge_listener = None
+            self._rosbridge_image_queue = []  # 用於接收圖像的 queue
+            self._rosbridge_queue_lock = threading.Lock()
+            # 在主線程初始化 rosbridge（非阻塞）
+            self.init_rosbridge_in_main_thread()
+        else:
+            # 使用 ROS2 原生訂閱 (UDP DDS)
+            self.get_logger().info(f"📡 Using ROS2 native subscription (Compressed)")
+            self.image_sub = self.create_subscription(
+                CompressedImage,
+                self.image_topic,
+                self.image_callback,
+                image_qos
+            )
         
         self.camera_info_sub = self.create_subscription(
             CameraInfo,
@@ -184,6 +213,34 @@ class MASt3RSLAMVisualizationNode(Node):
         
         # Timer for periodic saving
         self.save_timer = self.create_timer(self.save_interval, self.periodic_save_callback)
+        
+        # 新增：逐幀點雲發布器 (Frame-by-frame PointCloud2 publisher)
+        frame_pc_qos = QoSProfile(
+            history=HistoryPolicy.KEEP_LAST,
+            depth=10,  # 增加 buffer
+            reliability=ReliabilityPolicy.RELIABLE  # 使用 RELIABLE 確保本地端能收到
+        )
+        self.frame_pc_publisher = self.create_publisher(
+            PointCloud2,
+            '/mast3r/frame_pointcloud',
+            frame_pc_qos
+        )
+        self.frame_pointcloud_frame_id = 'mast3r_map'  # 座標系名稱
+        self.min_confidence_threshold = 0.95  # 置信度過濾閾值
+        self.get_logger().info(f"🎯 Frame PointCloud publisher: /mast3r/frame_pointcloud")
+        
+        # 新增：Keyframe 姿態更新發布器
+        pose_update_qos = QoSProfile(
+            history=HistoryPolicy.KEEP_LAST,
+            depth=10,
+            reliability=ReliabilityPolicy.RELIABLE
+        )
+        self.pose_update_publisher = self.create_publisher(
+            PoseArray,
+            '/mast3r/keyframe_pose_updates',
+            pose_update_qos
+        )
+        self.get_logger().info(f"🔄 Keyframe Pose Update publisher: /mast3r/keyframe_pose_updates")
         
         self.get_logger().info(f"MASt3R-SLAM Node with Visualization initialized")
         self.get_logger().info(f"Subscribing to: {self.image_topic}")
@@ -201,7 +258,283 @@ class MASt3RSLAMVisualizationNode(Node):
         
         # Initialize MASt3R-SLAM components
         self.initialize_slam()
+    
+    # ================== Rosbridge Functions ==================
+    
+    def init_rosbridge_in_main_thread(self):
+        """在主線程初始化 rosbridge 連接（非阻塞）"""
+        try:
+            import roslibpy
+            self._roslibpy = roslibpy
+        except ImportError:
+            self.get_logger().error("❌ roslibpy not installed! Run: pip install roslibpy")
+            return
         
+        try:
+            self.get_logger().info(f"🔌 Connecting to rosbridge...")
+            self.ros_client = roslibpy.Ros(host=self.rosbridge_host, port=self.rosbridge_port)
+            self.ros_client.run()  # 非阻塞，啟動背景線程
+            
+            # 等待連接
+            import time as t
+            for i in range(50):  # 最多等 5 秒
+                if self.ros_client.is_connected:
+                    break
+                t.sleep(0.1)
+            
+            if not self.ros_client.is_connected:
+                self.get_logger().error("❌ Failed to connect to rosbridge")
+                return
+                
+            self.get_logger().info(f"✅ Connected to rosbridge @ {self.rosbridge_host}:{self.rosbridge_port}")
+            
+            # 決定訂閱原始還是壓縮圖像
+            if self.rosbridge_use_compressed:
+                # 壓縮圖像 topic
+                compressed_topic = self.image_topic + '/compressed'
+                msg_type = 'sensor_msgs/CompressedImage'
+                self.get_logger().info(f"🗜️ Using COMPRESSED images: {compressed_topic}")
+            else:
+                compressed_topic = self.image_topic
+                msg_type = 'sensor_msgs/Image'
+            
+            # 訂閱 - callback 會在 roslibpy 的背景線程被呼叫
+            self.rosbridge_listener = roslibpy.Topic(
+                self.ros_client,
+                compressed_topic,
+                msg_type
+            )
+            
+            # 使用 lambda 把 msg 放入 queue
+            def on_message(msg):
+                with self._rosbridge_queue_lock:
+                    self._rosbridge_image_queue.append(msg)
+            
+            self.rosbridge_listener.subscribe(on_message)
+            self.get_logger().info(f"📷 Subscribed to {compressed_topic} via rosbridge")
+            
+            # ======== TF Forwarding via rosbridge ========
+            # 建立本地 TF publisher
+            self.tf_broadcaster = tf2_ros.TransformBroadcaster(self)
+            self.static_tf_broadcaster = tf2_ros.StaticTransformBroadcaster(self)
+            
+            # rosbridge 訂閱 /tf
+            self._rosbridge_tf_queue = []
+            self._rosbridge_tf_queue_lock = threading.Lock()
+            self.rosbridge_tf_listener = roslibpy.Topic(
+                self.ros_client,
+                '/tf',
+                'tf2_msgs/TFMessage'
+            )
+            
+            def on_tf_message(msg):
+                with self._rosbridge_tf_queue_lock:
+                    self._rosbridge_tf_queue.append(msg)
+            
+            self.rosbridge_tf_listener.subscribe(on_tf_message)
+            self.get_logger().info(f"🌐 Subscribed to /tf via rosbridge")
+            
+            # rosbridge 訂閱 /tf_static
+            self._rosbridge_tf_static_queue = []
+            self._rosbridge_tf_static_queue_lock = threading.Lock()
+            self.rosbridge_tf_static_listener = roslibpy.Topic(
+                self.ros_client,
+                '/tf_static',
+                'tf2_msgs/TFMessage'
+            )
+            
+            def on_tf_static_message(msg):
+                with self._rosbridge_tf_static_queue_lock:
+                    self._rosbridge_tf_static_queue.append(msg)
+            
+            self.rosbridge_tf_static_listener.subscribe(on_tf_static_message)
+            self.get_logger().info(f"🌐 Subscribed to /tf_static via rosbridge")
+            
+            # 建立 timer 來處理 queue 中的圖像
+            self.rosbridge_poll_timer = self.create_timer(0.05, self.poll_rosbridge_queue)
+            self.get_logger().info(f"🔄 Rosbridge poll timer started (50ms interval)")
+            
+        except Exception as e:
+            self.get_logger().error(f"❌ Rosbridge init failed: {e}")
+            import traceback
+            traceback.print_exc()
+    
+    def poll_rosbridge_queue(self):
+        """從 rosbridge queue 中取出圖像和 TF 並處理"""
+        # 處理圖像
+        with self._rosbridge_queue_lock:
+            if self._rosbridge_image_queue:
+                msg = self._rosbridge_image_queue.pop(0)
+                self.process_rosbridge_image(msg)
+        
+        # 處理 /tf
+        with self._rosbridge_tf_queue_lock:
+            while self._rosbridge_tf_queue:
+                tf_msg = self._rosbridge_tf_queue.pop(0)
+                self.process_rosbridge_tf(tf_msg, is_static=False)
+        
+        # 處理 /tf_static
+        with self._rosbridge_tf_static_queue_lock:
+            while self._rosbridge_tf_static_queue:
+                tf_msg = self._rosbridge_tf_static_queue.pop(0)
+                self.process_rosbridge_tf(tf_msg, is_static=True)
+    
+    def process_rosbridge_tf(self, msg, is_static=False):
+        """將 rosbridge TF 訊息轉換並在本地重新發布"""
+        try:
+            transforms = msg.get('transforms', [])
+            ros2_transforms = []
+            
+            # 使用本地當前時間，避免時鐘不同步導致的 TF_OLD_DATA 問題
+            current_time = self.get_clock().now().to_msg()
+            
+            for tf in transforms:
+                t = TransformStamped()
+                
+                # Header - 使用本地時間
+                header = tf.get('header', {})
+                if is_static:
+                    # Static TF 不需要時間戳
+                    t.header.stamp.sec = 0
+                    t.header.stamp.nanosec = 0
+                else:
+                    # Dynamic TF 使用當前時間
+                    t.header.stamp = current_time
+                t.header.frame_id = header.get('frame_id', '')
+                
+                # Child frame
+                t.child_frame_id = tf.get('child_frame_id', '')
+                
+                # Transform
+                transform = tf.get('transform', {})
+                translation = transform.get('translation', {})
+                rotation = transform.get('rotation', {})
+                
+                t.transform.translation.x = translation.get('x', 0.0)
+                t.transform.translation.y = translation.get('y', 0.0)
+                t.transform.translation.z = translation.get('z', 0.0)
+                
+                t.transform.rotation.x = rotation.get('x', 0.0)
+                t.transform.rotation.y = rotation.get('y', 0.0)
+                t.transform.rotation.z = rotation.get('z', 0.0)
+                t.transform.rotation.w = rotation.get('w', 1.0)
+                
+                ros2_transforms.append(t)
+            
+            # 發布到本地 ROS2
+            if ros2_transforms:
+                if is_static:
+                    self.static_tf_broadcaster.sendTransform(ros2_transforms)
+                else:
+                    self.tf_broadcaster.sendTransform(ros2_transforms)
+                    
+        except Exception as e:
+            self.get_logger().error(f"❌ Error processing rosbridge TF: {e}")
+    
+    def process_rosbridge_image(self, msg):
+        """處理從 rosbridge 收到的圖像（支援原始和壓縮格式）"""
+        try:
+            import base64
+            
+            # FPS 節流
+            current_time = time.time()
+            if self.min_frame_interval > 0:
+                if current_time - self.last_frame_time < self.min_frame_interval:
+                    self.dropped_count += 1
+                    return
+                self.last_frame_time = current_time
+            
+            # 判斷是壓縮還是原始圖像
+            if self.rosbridge_use_compressed:
+                # CompressedImage 格式
+                format_str = msg.get('format', 'jpeg')
+                data_base64 = msg['data']
+                
+                # 解碼 base64
+                image_data = base64.b64decode(data_base64)
+                
+                # 用 OpenCV 解碼 JPEG/PNG
+                np_arr = np.frombuffer(image_data, dtype=np.uint8)
+                cv_image = cv2.imdecode(np_arr, cv2.IMREAD_COLOR)
+                
+                if cv_image is None:
+                    self.get_logger().warn(f"Failed to decode compressed image (format: {format_str})")
+                    return
+                
+                # OpenCV 預設 BGR，轉成 RGB
+                cv_image = cv2.cvtColor(cv_image, cv2.COLOR_BGR2RGB)
+                
+            else:
+                # 原始 Image 格式
+                width = msg['width']
+                height = msg['height']
+                encoding = msg['encoding']
+                data_base64 = msg['data']
+                
+                # 解碼 base64 圖像資料
+                image_data = base64.b64decode(data_base64)
+                
+                # 根據編碼轉換為 numpy 陣列
+                if encoding in ['rgb8', 'bgr8']:
+                    np_arr = np.frombuffer(image_data, dtype=np.uint8).reshape(height, width, 3)
+                    if encoding == 'bgr8':
+                        np_arr = cv2.cvtColor(np_arr, cv2.COLOR_BGR2RGB)
+                    cv_image = np_arr
+                elif encoding == 'rgba8':
+                    np_arr = np.frombuffer(image_data, dtype=np.uint8).reshape(height, width, 4)
+                    cv_image = cv2.cvtColor(np_arr, cv2.COLOR_RGBA2RGB)
+                elif encoding == 'mono8':
+                    np_arr = np.frombuffer(image_data, dtype=np.uint8).reshape(height, width)
+                    cv_image = cv2.cvtColor(np_arr, cv2.COLOR_GRAY2RGB)
+                else:
+                    self.get_logger().warn(f"Unsupported encoding: {encoding}")
+                    return
+            
+            # Convert to 0-1 range for MASt3R
+            cv_image = cv_image.astype(np.float32) / 255.0
+            
+            # 提取時間戳
+            stamp = msg.get('header', {}).get('stamp', {})
+            sec = stamp.get('sec', 0) if isinstance(stamp, dict) else 0
+            nanosec = stamp.get('nanosec', 0) if isinstance(stamp, dict) else 0
+            timestamp = sec + nanosec * 1e-9
+            if timestamp == 0:
+                timestamp = time.time()  # 如果沒有時間戳，使用當前時間
+            
+            # 放入 buffer（與原生 ROS2 callback 相同邏輯）
+            with self.buffer_lock:
+                old_size = len(self.image_buffer)
+                self.image_buffer.append((timestamp, cv_image))
+                if old_size == 3:
+                    self.dropped_count += 1
+                    if self.dropped_count % 50 == 0:
+                        self.get_logger().info(f"📊 Dropped {self.dropped_count} frames due to processing lag")
+            
+            self.image_count += 1
+            
+            if self.image_count == 1:
+                self.get_logger().info(f"🎉 First image received via rosbridge!")
+                img_format = "compressed" if self.rosbridge_use_compressed else "raw"
+                self.get_logger().info(f"  Shape: {cv_image.shape}, Format: {img_format}")
+                
+        except Exception as e:
+            self.get_logger().error(f"Error processing rosbridge image: {str(e)}")
+    
+    def cleanup_rosbridge(self):
+        """清理 rosbridge 連接"""
+        if hasattr(self, 'rosbridge_listener') and self.rosbridge_listener:
+            try:
+                self.rosbridge_listener.unsubscribe()
+            except:
+                pass
+        if hasattr(self, 'ros_client') and self.ros_client:
+            try:
+                self.ros_client.terminate()
+            except:
+                pass
+    
+    # ================== Camera Callbacks ==================
+    
     def camera_info_callback(self, msg):
         """Store camera intrinsics from ROS CameraInfo message"""
         if self.camera_info is None:
@@ -233,15 +566,16 @@ class MASt3RSLAMVisualizationNode(Node):
                     return
                 self.last_frame_time = current_time
             
-            # Convert raw image to OpenCV format
-            cv_image = self.bridge.imgmsg_to_cv2(msg, "rgb8")
+            # Convert compressed image to OpenCV format
+            cv_image = self.bridge.compressed_imgmsg_to_cv2(msg, "rgb8")
             
             if cv_image is None:
                 self.get_logger().warning("Failed to convert raw image")
                 return
             
-            # Rotate 90 degrees clockwise for vertically positioned D435i
-            cv_image = cv2.rotate(cv_image, cv2.ROTATE_90_CLOCKWISE)
+            
+            # 註：D435i 直立時需要旋轉 90 度，D415 橫放則不需要
+            # cv_image = cv2.rotate(cv_image, cv2.ROTATE_90_CLOCKWISE)
             
             # Convert to 0-1 range for MASt3R
             if cv_image.dtype == np.uint8:
@@ -271,8 +605,8 @@ class MASt3RSLAMVisualizationNode(Node):
             self.image_count += 1
             
             if self.image_count == 1:
-                self.get_logger().info(f"🎉 First image received and rotated!")
-                self.get_logger().info(f"  Shape after rotation: {cv_image.shape}")
+                self.get_logger().info(f"🎉 First image received!")
+                self.get_logger().info(f"  Shape: {cv_image.shape}")
                 
         except Exception as e:
             self.get_logger().error(f"Error processing image: {str(e)}")
@@ -304,7 +638,7 @@ class MASt3RSLAMVisualizationNode(Node):
                 return
                 
             # Set up camera intrinsics
-            self.raw_h, self.raw_w = 640, 480  # After rotation: D435i 480x640 -> 640x480
+            self.raw_h, self.raw_w = 480, 640  # D415 橫放: 640x480 (width x height)
             if self.camera_info:
                 self.setup_camera_intrinsics()
             
@@ -375,33 +709,216 @@ class MASt3RSLAMVisualizationNode(Node):
             raise
     
     def setup_camera_intrinsics(self):
-        """Set up camera intrinsics from ROS CameraInfo message with rotation adjustment"""
+        """Set up camera intrinsics from ROS CameraInfo message (no rotation adjustment for D415)"""
         K_matrix = np.array(self.camera_info.k).reshape(3, 3)
         
-        # Adjust intrinsics for 90° clockwise rotation
-        original_width = self.camera_info.width
-        original_height = self.camera_info.height
+        # D415 橫放：直接使用原始內參，不需要旋轉調整
+        width = self.camera_info.width
+        height = self.camera_info.height
         
-        # After 90° clockwise rotation: (x,y) -> (y, width-1-x)
-        rotated_intrinsics = {
-            'fx': K_matrix[1, 1],  # fy becomes fx
-            'fy': K_matrix[0, 0],  # fx becomes fy  
-            'cx': K_matrix[1, 2],  # cy becomes cx
-            'cy': original_width - 1 - K_matrix[0, 2]  # adjusted cy
-        }
-        
-        # Create basic intrinsics matrix
+        # Create intrinsics matrix (no rotation adjustment needed)
         K_basic = np.array([
-            [rotated_intrinsics['fx'], 0, rotated_intrinsics['cx']],
-            [0, rotated_intrinsics['fy'], rotated_intrinsics['cy']],
+            [K_matrix[0, 0], 0, K_matrix[0, 2]],  # fx, 0, cx
+            [0, K_matrix[1, 1], K_matrix[1, 2]],  # 0, fy, cy
             [0, 0, 1]
         ], dtype=np.float32)
         self.K = torch.from_numpy(K_basic).to(self.device, dtype=torch.float32)
         
-        self.get_logger().info(f"📐 Camera intrinsics adjusted for rotation:")
-        self.get_logger().info(f"  Original: {original_width}x{original_height}")
-        self.get_logger().info(f"  Rotated: {original_height}x{original_width}")
-        self.get_logger().info(f"  Rotated intrinsics: fx={rotated_intrinsics['fx']:.2f}, fy={rotated_intrinsics['fy']:.2f}")
+        self.get_logger().info(f"📐 Camera intrinsics (D415 horizontal):")
+        self.get_logger().info(f"  Resolution: {width}x{height}")
+        self.get_logger().info(f"  Intrinsics: fx={K_matrix[0,0]:.2f}, fy={K_matrix[1,1]:.2f}, cx={K_matrix[0,2]:.2f}, cy={K_matrix[1,2]:.2f}")
+        
+    def publish_keyframe_pointcloud(self):
+        """發布最新 keyframe 的點雲到 /mast3r/frame_pointcloud"""
+        self.get_logger().info("📤 publish_keyframe_pointcloud() called")
+        try:
+            with self.keyframes_lock:
+                if self.keyframes is None or len(self.keyframes) == 0:
+                    self.get_logger().warn("📤 No keyframes available")
+                    return
+                # 取得最新的 keyframe
+                keyframe = self.keyframes.last_keyframe()
+                if keyframe is None:
+                    self.get_logger().warn("📤 last_keyframe() returned None")
+                    return
+                    
+                if keyframe.X_canon is None or keyframe.C is None:
+                    self.get_logger().warn("📤 X_canon or C is None")
+                    return
+                
+                # 取得點雲和置信度
+                X_canon = keyframe.X_canon  # (H*W, 3) 相機座標系的 3D 點（已 fusion）
+                C = keyframe.C              # (H*W, 1) 置信度
+                T_WC = keyframe.T_WC       # Sim3 從相機到世界的變換（已優化）
+            
+            self.get_logger().info(f"📤 Got keyframe data: X_canon shape={X_canon.shape}, C shape={C.shape}")
+            
+            # 過濾低置信度的點
+            valid_mask = (C[:, 0] > self.min_confidence_threshold).cpu().numpy()
+            
+            if valid_mask.sum() == 0:
+                self.get_logger().warn("📤 No valid points after confidence filter")
+                return
+            
+            self.get_logger().info(f"📤 Valid points: {valid_mask.sum()}")
+            
+            # 將點從相機座標轉換到世界座標
+            # T_WC.act() 將點從相機座標轉換到世界座標
+            X_world = T_WC.act(X_canon)  # (H*W, 3)
+            
+            # 轉換到 numpy，只取有效點
+            points_np = X_world.detach().cpu().numpy()[valid_mask].astype(np.float32)
+            
+            # 從 uimg 取得顏色
+            # keyframe.uimg: (H, W, 3) 正規化後的 RGB
+            if hasattr(keyframe, 'uimg') and keyframe.uimg is not None:
+                uimg = keyframe.uimg.numpy() if hasattr(keyframe.uimg, 'numpy') else keyframe.uimg
+                h, w = uimg.shape[:2]
+                # 創建像素座標對應的顏色
+                flat_colors = (uimg.reshape(-1, 3) * 255).astype(np.uint8)
+                colors_np = flat_colors[valid_mask]
+            else:
+                # 預設白色
+                colors_np = np.ones((points_np.shape[0], 3), dtype=np.uint8) * 255
+            
+            if len(points_np) == 0:
+                self.get_logger().warn("📤 No points after processing")
+                return
+            
+            # Unity 左手座標轉換：Z = -Z (ROS 右手 → Unity 左手)
+            points_np[:, 2] = -points_np[:, 2]
+            
+            # 創建 PointCloud2 訊息
+            msg = PointCloud2()
+            msg.header = Header()
+            msg.header.stamp = self.get_clock().now().to_msg()
+            msg.header.frame_id = self.frame_pointcloud_frame_id
+            
+            msg.height = 1
+            msg.width = len(points_np)
+            msg.is_bigendian = False
+            msg.is_dense = True
+            
+            # 欄位定義：X, Y, Z, RGB
+            msg.fields = [
+                PointField(name='x', offset=0, datatype=PointField.FLOAT32, count=1),
+                PointField(name='y', offset=4, datatype=PointField.FLOAT32, count=1),
+                PointField(name='z', offset=8, datatype=PointField.FLOAT32, count=1),
+                PointField(name='rgb', offset=12, datatype=PointField.UINT32, count=1),
+            ]
+            msg.point_step = 16
+            msg.row_step = msg.point_step * msg.width
+            
+            # 高效向量化打包
+            point_dtype = np.dtype([
+                ('x', '<f4'), ('y', '<f4'), ('z', '<f4'),
+                ('rgb', '<u4')
+            ])
+            
+            point_data = np.zeros(len(points_np), dtype=point_dtype)
+            point_data['x'] = points_np[:, 0]
+            point_data['y'] = points_np[:, 1]
+            point_data['z'] = points_np[:, 2]
+            
+            # 打包 RGB
+            r = colors_np[:, 0].astype(np.uint32)
+            g = colors_np[:, 1].astype(np.uint32)
+            b = colors_np[:, 2].astype(np.uint32)
+            point_data['rgb'] = (r << 16) | (g << 8) | b
+            
+            msg.data = point_data.tobytes()
+            
+            # 發布
+            self.frame_pc_publisher.publish(msg)
+            self.get_logger().info(f"✅ Published pointcloud: {len(points_np)} points")
+            
+        except Exception as e:
+            self.get_logger().error(f"❌ Error publishing frame pointcloud: {str(e)}")
+            import traceback
+            traceback.print_exc()
+    
+    def publish_keyframe_pose_updates(self):
+        """
+        檢查 dirty keyframes 並發布姿態更新
+        
+        訊息格式：
+        - header.frame_id: "kf_ids:0,1,5|scales:1.0,1.0,1.0"
+        - poses[]: 每個 Pose 對應一個 keyframe 的 T_WC
+        """
+        try:
+            with self.keyframes_lock:
+                if self.keyframes is None or len(self.keyframes) == 0:
+                    return
+                
+                # 取得所有 dirty keyframes 的索引
+                dirty_idx = self.keyframes.get_dirty_idx()
+                
+                if len(dirty_idx) == 0:
+                    return
+                
+                # 收集 dirty keyframes 的姿態資訊
+                kf_ids = []
+                scales = []
+                poses = []
+                
+                for idx in dirty_idx:
+                    idx = int(idx)
+                    if idx >= len(self.keyframes):
+                        continue
+                    
+                    keyframe = self.keyframes[idx]
+                    T_WC = keyframe.T_WC  # Sim3: rotation + translation + scale
+                    
+                    # 取得 Sim3 的 matrix 並提取資訊
+                    # Sim3.matrix() 返回 4x4 矩陣，包含 scale
+                    mat = T_WC.matrix()[0].cpu().numpy()  # (4, 4)
+                    
+                    # 提取 scale (從 Sim3 的 data 中)
+                    # Sim3 data format: [qx, qy, qz, qw, tx, ty, tz, s] (8 elements)
+                    sim3_data = T_WC.data[0].cpu().numpy()  # (8,)
+                    scale = float(sim3_data[7]) if len(sim3_data) > 7 else 1.0
+                    
+                    # 提取 quaternion (qx, qy, qz, qw)
+                    qx, qy, qz, qw = sim3_data[0], sim3_data[1], sim3_data[2], sim3_data[3]
+                    
+                    # 提取 translation (考慮 scale)
+                    tx, ty, tz = sim3_data[4], sim3_data[5], sim3_data[6]
+                    
+                    # ROS 座標 -> Unity 左手座標轉換：Z = -Z
+                    tz_unity = -tz
+                    
+                    # 創建 Pose 訊息
+                    pose = Pose()
+                    pose.position.x = float(tx)
+                    pose.position.y = float(ty)
+                    pose.position.z = float(tz_unity)
+                    pose.orientation.x = float(qx)
+                    pose.orientation.y = float(qy)
+                    pose.orientation.z = float(-qz)  # Unity 左手座標
+                    pose.orientation.w = float(qw)
+                    
+                    kf_ids.append(str(keyframe.frame_id))
+                    scales.append(f"{scale:.6f}")
+                    poses.append(pose)
+            
+            if len(poses) == 0:
+                return
+            
+            # 創建 PoseArray 訊息
+            msg = PoseArray()
+            msg.header.stamp = self.get_clock().now().to_msg()
+            # 編碼 keyframe IDs 和 scales 到 frame_id
+            msg.header.frame_id = f"kf_ids:{','.join(kf_ids)}|scales:{','.join(scales)}"
+            msg.poses = poses
+            
+            # 發布
+            self.pose_update_publisher.publish(msg)
+            self.get_logger().info(f"🔄 Published pose updates for {len(poses)} keyframes: {kf_ids}")
+            
+        except Exception as e:
+            import traceback
+            self.get_logger().error(f"❌ Error publishing pose updates: {str(e)}")
+            self.get_logger().error(f"Traceback: {traceback.format_exc()}")
         
     def process_images(self):
         """
@@ -587,6 +1104,9 @@ class MASt3RSLAMVisualizationNode(Node):
                         self.states.queue_global_optimization(len(self.keyframes) - 1)
                         self.states.set_mode(Mode.TRACKING)
                         self.states.set_frame(frame)
+                    
+                    # 發布第一個 keyframe 的點雲（有 fusion）
+                    self.publish_keyframe_pointcloud()
                         
                     self.get_logger().info("✅ SLAM initialized - tracking started")
                     i += 1
@@ -617,6 +1137,12 @@ class MASt3RSLAMVisualizationNode(Node):
                         with self.states_lock:
                             self.states.queue_global_optimization(len(self.keyframes) - 1)
                         self.get_logger().info(f"📍 New keyframe added (total: {len(self.keyframes)})")
+                        
+                        # 發布最新的 keyframe 點雲到 Unity（有 fusion）
+                        self.publish_keyframe_pointcloud()
+                
+                # 檢查並發布 dirty keyframes 的姿態更新
+                self.publish_keyframe_pose_updates()
                 
                 # Periodic saving
                 current_time = time.time()

@@ -1,12 +1,25 @@
 import lietorch
 import torch
 from mast3r_slam.config import config
+from mast3r_slam.debug_logger import log_event, tensor_summary
 from mast3r_slam.frame import SharedKeyframes
 from mast3r_slam.geometry import (
     constrain_points_to_ray,
 )
 from mast3r_slam.mast3r_utils import mast3r_match_symmetric
 import mast3r_slam_backends
+
+
+def _to_float(value):
+    return float(value.detach().cpu().item())
+
+
+def _to_int(value):
+    return int(value.detach().cpu().item())
+
+
+def _to_bool(value):
+    return bool(value.detach().cpu().item())
 
 
 class FactorGraph:
@@ -28,6 +41,7 @@ class FactorGraph:
         self.K = K
 
     def add_factors(self, ii, jj, min_match_frac, is_reloc=False):
+        graph_edges_before = int(self.ii.numel())
         kf_ii = [self.frames[idx] for idx in ii]
         kf_jj = [self.frames[idx] for idx in jj]
         feat_i = torch.cat([kf_i.feat for kf_i in kf_ii])
@@ -72,11 +86,53 @@ class FactorGraph:
         invalid_edges = torch.minimum(match_frac_j, match_frac_i) < min_match_frac
         consecutive_edges = ii_tensor == (jj_tensor - 1)
         invalid_edges = (~consecutive_edges) & invalid_edges
+        valid_edges = ~invalid_edges
 
-        if invalid_edges.any() and is_reloc:
+        edge_log = []
+        for edge_idx in range(ii_tensor.numel()):
+            edge_log.append(
+                {
+                    "ii": _to_int(ii_tensor[edge_idx]),
+                    "jj": _to_int(jj_tensor[edge_idx]),
+                    "consecutive": _to_bool(consecutive_edges[edge_idx]),
+                    "accepted": _to_bool(valid_edges[edge_idx]),
+                    "invalid": _to_bool(invalid_edges[edge_idx]),
+                    "match_frac_j": _to_float(match_frac_j[edge_idx]),
+                    "match_frac_i": _to_float(match_frac_i[edge_idx]),
+                    "valid_match_j_frac": _to_float(
+                        valid_match_j[edge_idx].float().mean()
+                    ),
+                    "valid_match_i_frac": _to_float(
+                        valid_match_i[edge_idx].float().mean()
+                    ),
+                    "valid_qj_frac": _to_float(valid_Qj[edge_idx].float().mean()),
+                    "valid_qi_frac": _to_float(valid_Qi[edge_idx].float().mean()),
+                    "qj": tensor_summary(Qj[edge_idx], include_norm=False),
+                    "qi": tensor_summary(Qi[edge_idx], include_norm=False),
+                }
+            )
+
+        reloc_rejected = _to_bool(invalid_edges.any()) and is_reloc
+        if reloc_rejected:
+            log_event(
+                "factor_graph_edges",
+                {
+                    "is_reloc": bool(is_reloc),
+                    "reloc_rejected": True,
+                    "min_match_frac": float(min_match_frac),
+                    "q_conf_thresh": float(self.cfg["Q_conf"]),
+                    "candidate_edge_count": int(ii_tensor.numel()),
+                    "accepted_edge_count": 0,
+                    "graph_edges_before": graph_edges_before,
+                    "graph_edges_after": graph_edges_before,
+                    "feat_i": tensor_summary(feat_i),
+                    "feat_j": tensor_summary(feat_j),
+                    "edges": edge_log,
+                },
+                section="log_factor_edges",
+            )
             return False
 
-        valid_edges = ~invalid_edges
         ii_tensor = ii_tensor[valid_edges]
         jj_tensor = jj_tensor[valid_edges]
         idx_i2j = idx_i2j[valid_edges]
@@ -95,7 +151,25 @@ class FactorGraph:
         self.Q_ii2jj = torch.cat([self.Q_ii2jj, Qj])
         self.Q_jj2ii = torch.cat([self.Q_jj2ii, Qi])
 
-        added_new_edges = valid_edges.sum() > 0
+        added_new_edges = _to_bool(valid_edges.sum() > 0)
+        log_event(
+            "factor_graph_edges",
+            {
+                "is_reloc": bool(is_reloc),
+                "reloc_rejected": False,
+                "min_match_frac": float(min_match_frac),
+                "q_conf_thresh": float(self.cfg["Q_conf"]),
+                "candidate_edge_count": int(valid_edges.numel()),
+                "accepted_edge_count": int(valid_edges.sum().detach().cpu().item()),
+                "graph_edges_before": graph_edges_before,
+                "graph_edges_after": int(self.ii.numel()),
+                "added_new_edges": bool(added_new_edges),
+                "feat_i": tensor_summary(feat_i),
+                "feat_j": tensor_summary(feat_j),
+                "edges": edge_log,
+            },
+            section="log_factor_edges",
+        )
         return added_new_edges
 
     def get_unique_kf_idx(self):

@@ -51,12 +51,14 @@ class Window(WindowEvents):
             self.set_font_scale(2.0)
             self.scale = 2
         self.clear = hex2rgba("#1E2326", alpha=1)
-        resources.register_dir((Path(__file__).parent.parent / "resources").resolve())
+        resource_dir = (Path(__file__).parent.parent / "resources").resolve()
+        resources.register_dir(resource_dir)
 
-        self.line_prog = self.load_program("programs/lines.glsl")
+        self.line_prog = self.load_program((resource_dir / "programs/lines.glsl").as_posix())
         self.surfelmap_prog = self.load_program("programs/surfelmap.glsl")
         self.trianglemap_prog = self.load_program("programs/trianglemap.glsl")
         self.pointmap_prog = self.surfelmap_prog
+        print(f"[viz] line shader: {self.line_prog.extra['meta'].resolved_path}")
 
         width, height = self.wnd.size
         self.camera = Camera(
@@ -100,11 +102,16 @@ class Window(WindowEvents):
         self.ctx.enable(moderngl.DEPTH_TEST)
         if self.culling:
             self.ctx.enable(moderngl.CULL_FACE)
+        else:
+            self.ctx.disable(moderngl.CULL_FACE)
         self.ctx.clear(*self.clear)
 
         self.ctx.point_size = 2
         if self.show_axis:
+            self.ctx.disable(moderngl.CULL_FACE)
             self.axis.render(self.camera)
+            if self.culling:
+                self.ctx.enable(moderngl.CULL_FACE)
 
         curr_frame = self.states.get_frame()
         h, w = curr_frame.img_shape.flatten()
@@ -212,8 +219,15 @@ class Window(WindowEvents):
                 depth_bias=self.depth_bias,
             )
 
+        # Render lines/frustums on top so pointmap depth/culling cannot hide them.
+        self.ctx.disable(moderngl.DEPTH_TEST)
+        self.ctx.disable(moderngl.CULL_FACE)
+        self.ctx.line_width = max(1.0, float(self.line_thickness * self.scale))
         self.lines.render(self.camera)
         self.frustums.render(self.camera)
+        self.ctx.enable(moderngl.DEPTH_TEST)
+        if self.culling:
+            self.ctx.enable(moderngl.CULL_FACE)
         self.render_ui()
 
     def render_ui(self):
@@ -318,6 +332,21 @@ class Window(WindowEvents):
         )
         image_with_text(self.kf_img, size, "kf", same_line=False)
         image_with_text(self.curr_img, size, "curr", same_line=False)
+
+        imgui.spacing()
+        with self.keyframes.lock:
+            kf_count = len(self.keyframes)
+            last_T = None
+            if kf_count > 0:
+                last_T = self.keyframes.T_WC[kf_count - 1, 0].clone()
+        with self.states.lock:
+            edges_count = min(len(self.states.edges_ii), len(self.states.edges_jj))
+        if last_T is not None:
+            t_wc = lietorch.Sim3(last_T).matrix()[:3, 3].cpu().numpy()
+            t_norm = float(np.linalg.norm(t_wc))
+            imgui.text(f"debug kf:{kf_count} edges:{edges_count} t_norm:{t_norm:.3f}")
+        else:
+            imgui.text("debug kf:0 edges:0 t_norm:n/a")
 
         imgui.end()
 

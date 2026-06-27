@@ -8,7 +8,24 @@ from dust3r.utils.image import ImgNorm
 from mast3r.model import AsymmetricMASt3R
 from mast3r_slam.retrieval_database import RetrievalDatabase
 from mast3r_slam.config import config
+from mast3r_slam.debug_logger import log_event, tensor_preview, tensor_summary
 import mast3r_slam.matching as matching
+
+
+def _log_encoded_feature(frame, source):
+    log_event(
+        "encoder_feature",
+        {
+            "source": source,
+            "frame_id": int(frame.frame_id),
+            "img_shape": tensor_preview(frame.img_shape),
+            "img_true_shape": tensor_preview(frame.img_true_shape),
+            "feat": tensor_summary(frame.feat),
+            "pos": tensor_summary(frame.pos, include_norm=False),
+            "pos_preview": tensor_preview(frame.pos),
+        },
+        section="log_encoder_features",
+    )
 
 
 def load_mast3r(path=None, device="cuda"):
@@ -58,10 +75,12 @@ def mast3r_symmetric_inference(model, frame_i, frame_j):
         frame_i.feat, frame_i.pos, _ = model._encode_image(
             frame_i.img, frame_i.img_true_shape
         )
+        _log_encoded_feature(frame_i, "symmetric_i")
     if frame_j.feat is None:
         frame_j.feat, frame_j.pos, _ = model._encode_image(
             frame_j.img, frame_j.img_true_shape
         )
+        _log_encoded_feature(frame_j, "symmetric_j")
 
     feat1, feat2 = frame_i.feat, frame_j.feat
     pos1, pos2 = frame_i.pos, frame_j.pos
@@ -119,6 +138,7 @@ def mast3r_decode_symmetric_batch(
 def mast3r_inference_mono(model, frame):
     if frame.feat is None:
         frame.feat, frame.pos, _ = model._encode_image(frame.img, frame.img_true_shape)
+        _log_encoded_feature(frame, "mono")
 
     feat = frame.feat
     pos = frame.pos
@@ -186,10 +206,12 @@ def mast3r_asymmetric_inference(model, frame_i, frame_j):
         frame_i.feat, frame_i.pos, _ = model._encode_image(
             frame_i.img, frame_i.img_true_shape
         )
+        _log_encoded_feature(frame_i, "asymmetric_i")
     if frame_j.feat is None:
         frame_j.feat, frame_j.pos, _ = model._encode_image(
             frame_j.img, frame_j.img_true_shape
         )
+        _log_encoded_feature(frame_j, "asymmetric_j")
 
     feat1, feat2 = frame_i.feat, frame_j.feat
     pos1, pos2 = frame_i.pos, frame_j.pos

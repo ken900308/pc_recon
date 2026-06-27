@@ -2,6 +2,7 @@ import torch
 import numpy as np
 from mast3r.retrieval.processor import Retriever
 from mast3r.retrieval.model import how_select_local
+from mast3r_slam.debug_logger import log_event, tensor_preview, tensor_summary
 
 from asmk import io_helpers
 
@@ -20,9 +21,20 @@ class RetrievalDatabase(Retriever):
         self.centroids = torch.from_numpy(self.asmk.codebook.centroids).to(
             device=self.query_device, dtype=self.query_dtype
         )
+        log_event(
+            "retrieval_database_initialized",
+            {
+                "modelname": modelname,
+                "device": str(device),
+                "centroids": tensor_summary(self.centroids),
+                "retrieval_nfeat": int(self.model.nfeat),
+                "retrieval_dim": int(self.model.dim),
+            },
+            section="log_retrieval",
+        )
 
     # Mirrors forward_local in extract_local_features from retrieval/model.py
-    def prep_features(self, backbone_feat):
+    def prep_features(self, backbone_feat, frame_id=None, retrieval_id=None):
         retrieval_model = self.model
 
         # extract_features_and_attention without the encoding!
@@ -34,15 +46,34 @@ class RetrievalDatabase(Retriever):
         proj_feat_whitened = retrieval_model.postwhiten(proj_feat)
 
         # how_select_local in
-        topk_features, _, _ = how_select_local(
+        topk_features, topk_attn, topk_indices = how_select_local(
             proj_feat_whitened, attention, retrieval_model.nfeat
+        )
+        log_event(
+            "retrieval_prep_features",
+            {
+                "frame_id": frame_id,
+                "retrieval_id": retrieval_id,
+                "nfeat": int(retrieval_model.nfeat),
+                "backbone_feat": tensor_summary(backbone_feat),
+                "prewhitened_feat": tensor_summary(backbone_feat_prewhitened),
+                "projected_feat": tensor_summary(proj_feat),
+                "attention": tensor_summary(attention, include_norm=False),
+                "postwhitened_feat": tensor_summary(proj_feat_whitened),
+                "topk_features": tensor_summary(topk_features),
+                "topk_attention": tensor_summary(topk_attn, include_norm=False),
+                "topk_attention_preview": tensor_preview(topk_attn),
+                "topk_indices_preview": tensor_preview(topk_indices),
+            },
+            section="log_retrieval",
         )
 
         return topk_features
 
     def update(self, frame, add_after_query, k, min_thresh=0.0):
-        feat = self.prep_features(frame.feat)
         id = self.kf_counter  # Using own counter since otherwise messes up IVF
+        frame_id = int(frame.frame_id)
+        feat = self.prep_features(frame.feat, frame_id=frame_id, retrieval_id=id)
 
         feat_np = feat[0].cpu().numpy()  # Assumes one frame at a time!
         id_np = id * np.ones(feat_np.shape[0], dtype=np.int64)
@@ -53,6 +84,12 @@ class RetrievalDatabase(Retriever):
         # Only query if already an image
         topk_image_inds = []
         topk_codes = None  # Change this if actualy querying
+        query_log = {
+            "queried": False,
+            "topk_internal_ids": [],
+            "topk_scores": [],
+            "valid_mask": [],
+        }
         if self.kf_counter > 0:
             ranks, ranked_scores, topk_codes = self.query(feat_np, id_np)
 
@@ -65,9 +102,37 @@ class RetrievalDatabase(Retriever):
             valid = topk_images.values > min_thresh
             topk_image_inds = topk_images.indices[valid]
             topk_image_inds = topk_image_inds.tolist()
+            preview_k = int(k)
+            query_log = {
+                "queried": True,
+                "ranks_shape": list(ranks.shape),
+                "ranked_scores": tensor_summary(torch.from_numpy(ranked_scores)),
+                "scores": tensor_summary(scores, include_norm=False),
+                "topk_internal_ids": tensor_preview(topk_images.indices, limit=preview_k),
+                "topk_scores": tensor_preview(topk_images.values, limit=preview_k),
+                "valid_mask": tensor_preview(valid, limit=preview_k),
+            }
 
         if add_after_query:
             self.add_to_database(feat_np, id_np, topk_codes)
+
+        log_event(
+            "retrieval_update",
+            {
+                "frame_id": frame_id,
+                "retrieval_id": int(id),
+                "add_after_query": bool(add_after_query),
+                "database_size_before": int(database_size),
+                "database_size_after": int(self.ivf_builder.ivf.n_images),
+                "kf_counter_after": int(self.kf_counter),
+                "selected_feature_shape": list(feat_np.shape),
+                "k": int(k),
+                "min_thresh": float(min_thresh),
+                "returned_image_inds": [int(i) for i in topk_image_inds],
+                **query_log,
+            },
+            section="log_retrieval",
+        )
 
         return topk_image_inds
 
@@ -87,11 +152,30 @@ class RetrievalDatabase(Retriever):
         return ranks, scores, topk
 
     def add_to_database(self, feat_np, id_np, topk_codes):
+        database_size_before = self.ivf_builder.ivf.n_images
         self.add_to_ivf_custom(feat_np, id_np, topk_codes)
 
         # Bookkeeping
         self.kf_ids.append(id_np[0])
         self.kf_counter += 1
+        log_event(
+            "retrieval_add_to_database",
+            {
+                "retrieval_id": int(id_np[0]),
+                "n_descriptors": int(feat_np.shape[0]),
+                "descriptor_dim": int(feat_np.shape[1]) if feat_np.ndim > 1 else None,
+                "database_size_before": int(database_size_before),
+                "database_size_after": int(self.ivf_builder.ivf.n_images),
+                "kf_counter_after": int(self.kf_counter),
+                "reused_topk_codes": topk_codes is not None,
+                "topk_codes_preview": (
+                    None
+                    if topk_codes is None
+                    else tensor_preview(torch.from_numpy(topk_codes))
+                ),
+            },
+            section="log_retrieval",
+        )
 
     def quantize_custom(self, qvecs, params):
         # Using trick for efficient distance matrix

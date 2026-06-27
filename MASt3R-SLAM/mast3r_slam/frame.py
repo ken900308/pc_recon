@@ -3,6 +3,7 @@ from enum import Enum
 from typing import Optional
 import lietorch
 import torch
+from mast3r_slam.debug_logger import log_event, tensor_preview, tensor_summary
 from mast3r_slam.mast3r_utils import resize_img
 from mast3r_slam.config import config
 
@@ -270,6 +271,7 @@ class SharedKeyframes:
 
     def __setitem__(self, idx, value: Frame) -> None:
         with self.lock:
+            is_new_keyframe = idx >= self.n_size.value
             self.n_size.value = max(idx + 1, self.n_size.value)
 
             # set the attributes
@@ -286,6 +288,20 @@ class SharedKeyframes:
             self.N[idx] = value.N
             self.N_updates[idx] = value.N_updates
             self.is_dirty[idx] = True
+            if is_new_keyframe:
+                log_event(
+                    "keyframe_store_feature",
+                    {
+                        "keyframe_idx": int(idx),
+                        "frame_id": int(value.frame_id),
+                        "img_shape": tensor_preview(value.img_shape),
+                        "img_true_shape": tensor_preview(value.img_true_shape),
+                        "feat": tensor_summary(value.feat),
+                        "pos": tensor_summary(value.pos, include_norm=False),
+                        "pos_preview": tensor_preview(value.pos),
+                    },
+                    section="log_keyframe_store",
+                )
             return idx
 
     def __len__(self):

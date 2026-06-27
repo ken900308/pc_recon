@@ -28,8 +28,6 @@ import torch.multiprocessing as mp
 
 # Global variables for graceful shutdown
 should_exit = False
-last_save_time = 0
-save_interval = 5  # Save every 5 seconds
 
 
 def signal_handler(sig, frame):
@@ -51,22 +49,14 @@ def signal_handler(sig, frame):
 
 def save_reconstruction_now(args, dataset, keyframes, last_msg, force=False):
     """Save reconstruction immediately"""
-    global last_save_time
-    current_time = time.time()
-    
-    # Check if we should save (either forced or enough time has passed)
-    if not force and current_time - last_save_time < save_interval:
-        return False
-        
     if dataset.save_results and len(keyframes) > 0:
         save_dir, seq_name = eval.prepare_savedir(args, dataset)
         
         # Save trajectory
-        eval.save_traj(save_dir, f"{seq_name}_partial.txt", dataset.timestamps, keyframes)
+        eval.save_traj(save_dir, f"{seq_name}.txt", dataset.timestamps, keyframes)
         
-        # Save reconstruction with timestamp
-        timestamp = datetime.datetime.now().strftime("%H%M%S")
-        ply_filename = f"{seq_name}_partial_{timestamp}.ply" if not force else f"{seq_name}.ply"
+        # Save final reconstruction
+        ply_filename = f"{seq_name}_final.ply"
         eval.save_reconstruction(
             save_dir,
             ply_filename,
@@ -79,7 +69,6 @@ def save_reconstruction_now(args, dataset, keyframes, last_msg, force=False):
             save_dir / "keyframes" / seq_name, dataset.timestamps, keyframes
         )
         
-        last_save_time = current_time
         print(f"Saved reconstruction to {save_dir / ply_filename}")
         return True
     return False
@@ -217,6 +206,7 @@ if __name__ == "__main__":
     parser.add_argument("--dataset", default="datasets/tum/rgbd_dataset_freiburg1_desk")
     parser.add_argument("--config", default="config/base.yaml")
     parser.add_argument("--save-as", default="default")
+    parser.add_argument("--viz", action="store_true", help="Enable visualization (default)")
     parser.add_argument("--no-viz", action="store_true")
     parser.add_argument("--calib", default="")
 
@@ -225,10 +215,6 @@ if __name__ == "__main__":
     load_config(args.config)
     print(args.dataset)
     print(config)
-
-    manager = mp.Manager()
-    main2viz = new_queue(manager, args.no_viz)
-    viz2main = new_queue(manager, args.no_viz)
 
     dataset = load_dataset(args.dataset)
     dataset.subsample(config["dataset"]["subsample"])
@@ -246,6 +232,21 @@ if __name__ == "__main__":
             intrinsics["calibration"],
         )
 
+    has_calib = dataset.has_calib()
+    use_calib = config["use_calib"]
+
+    if use_calib and not has_calib:
+        print(
+            "[Error] Calibration is required because config use_calib=True, "
+            "but this dataset has no intrinsics. Pass --calib config/intrinsics.yaml "
+            "or set use_calib: False."
+        )
+        sys.exit(1)
+
+    manager = mp.Manager()
+    main2viz = new_queue(manager, args.no_viz)
+    viz2main = new_queue(manager, args.no_viz)
+
     keyframes = SharedKeyframes(manager, h, w)
     states = SharedStates(manager, h, w)
 
@@ -260,12 +261,6 @@ if __name__ == "__main__":
     model = load_mast3r(device=device)
     model.share_memory()
 
-    has_calib = dataset.has_calib()
-    use_calib = config["use_calib"]
-
-    if use_calib and not has_calib:
-        print("[Warning] No calibration provided for this dataset!")
-        sys.exit(0)
     K = None
     if use_calib:
         K = torch.from_numpy(dataset.camera_intrinsics.K_frame).to(
@@ -373,10 +368,6 @@ if __name__ == "__main__":
                         break
                 time.sleep(0.01)
                 
-        # Periodic saving every save_interval seconds
-        if i > 0 and len(keyframes) > 0:
-            save_reconstruction_now(args, dataset, keyframes, last_msg, force=False)
-            
         # log time
         if i % 30 == 0:
             FPS = i / (time.time() - fps_timer)

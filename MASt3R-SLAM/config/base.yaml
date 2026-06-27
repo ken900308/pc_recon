@@ -1,4 +1,4 @@
-use_calib: False
+use_calib: True
 single_thread: False
 dataset:
   subsample: 1
@@ -56,3 +56,13 @@ retrieval:
 reloc:
   min_match_frac: 0.3
   strict: True
+
+debug:
+  feature_log:
+    enabled: True
+    path: logs/retrieval_debug/log.txt
+    preview_limit: 20
+    log_encoder_features: True
+    log_keyframe_store: True
+    log_retrieval: True
+    log_factor_edges: True

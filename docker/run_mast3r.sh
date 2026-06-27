@@ -4,10 +4,12 @@ set -euo pipefail
 # 預設參數（可改）
 DATASET_DEFAULT="datasets/tum/rgbd_dataset_freiburg1_desk"
 CONFIG_DEFAULT="config/base.yaml"
+REBUILD_DEFAULT="0"  # 0 = skip rebuild, 1 = rebuild image
 
 DATASET="${1:-$DATASET_DEFAULT}"
 CONFIG="${2:-$CONFIG_DEFAULT}"
 EXTRA_ARGS="${3:-}"    # 你想傳給 main.py 的額外參數（可留空）
+REBUILD="${REBUILD:-$REBUILD_DEFAULT}"
 
 # 若要 GUI，先允許 X11（只需在本機跑一次）
 if command -v xhost >/dev/null 2>&1; then
@@ -15,7 +17,11 @@ if command -v xhost >/dev/null 2>&1; then
 fi
 
 # 用 docker compose 啟動工作容器，在容器內做安裝＋執行（不自動刪除）
-docker compose up -d mast3r_git
+if [[ "$REBUILD" == "1" ]]; then
+  docker compose up -d --build mast3r_git
+else
+  docker compose up -d mast3r_git
+fi
 docker exec -it mast3r_git bash -lc "
   set -euo pipefail
 

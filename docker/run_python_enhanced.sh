@@ -84,10 +84,12 @@ fi
 echo "Starting MASt3R-SLAM..."
 
 # Set up X11 forwarding for GUI
-export DISPLAY=:0
+# Preserve current host DISPLAY instead of forcing :0.
+export DISPLAY="${DISPLAY:-:0}"
 if command -v xhost >/dev/null 2>&1; then
-    echo "Setting up X11 permissions..."
-    xhost +local:docker >/dev/null 2>&1 || true
+    echo "Setting up X11 permissions for DISPLAY=${DISPLAY}..."
+    xhost +si:localuser:root >/dev/null 2>&1 || true
+    xhost +local:root >/dev/null 2>&1 || true
 fi
 
 # Parse arguments
